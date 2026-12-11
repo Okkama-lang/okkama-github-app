@@ -1,0 +1,17 @@
+module test_key;
+
+// Writes the tests' throwaway private key (PKCS#1, as GitHub gives a key) to
+// the file given as the first argument, for the quickstart run against the
+// fake.
+
+import "tests/keys" take TestKeys;
+import "fs/file" take File, FileMode;
+import "fs/path" take Path;
+import "cli/arguments" take ProcessArguments;
+
+main() is int {
+    File(path: Path(ProcessArguments().strings()[0]), mode: FileMode.writing).text().write(
+        TestKeys().pkcs1()
+    );
+    0;
+}

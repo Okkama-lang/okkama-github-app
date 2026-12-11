@@ -1,0 +1,1043 @@
+module githubapp;
+
+// A GitHub App for Okkama (https://docs.github.com/en/apps): installation
+// authentication, paginated issue and pull request reads, issue writes,
+// throttling as typed failures, and verified, deduplicated webhook events.
+//
+//     let app = GitHubApp(app_id: "12345", private_key: pem_text);   // PKCS#1 or PKCS#8 PEM
+//     let repo = (await app.installation_for("acme", "widgets")).repository("acme", "widgets");
+//     let issues = await repo.issues();               // every page, pull requests left out
+//     await repo.comment(number: 7, body: "Thanks!");
+//
+// The app signs a short JWT (RS256) to ask for an installation token, which
+// is cached and renewed five minutes before its hour is up; a token can be
+// narrowed to some repositories and permissions. Tokens never appear in a
+// failure. A primary or secondary rate limit is GitHubFailure.rate_limited
+// with the seconds to wait. Webhook deliveries are checked with
+// X-Hub-Signature-256 over the raw body and deduplicated by
+// X-GitHub-Delivery.
+
+import "json" take Json, JsonField, JsonKind, ParsedJson;
+import "http/client" take HttpClient;
+import "http/exchange" take Exchanging;
+import "http/message" take Request, Response;
+import "http/method" take Method;
+import "http/body" take JsonBody, TextBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "crypto/jwt" take JwtToken, JwtRsaKey, JwtAlgorithm;
+import "crypto/rsa" take RsaPrivateKey;
+import "crypto/secret" take SecretBytes;
+import "crypto/hmac" take Hmac, HmacHash;
+import "crypto/constant_time" take ConstantTimeEqual;
+import "encoding/pem" take PemBlock;
+import "encoding/hex" take HexDecoded;
+import "encoding/utf" take Utf8Encoded;
+import "time/clock" take Timing, SystemClock;
+import "time/duration" take Duration;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+import "strings/parse" take Number;
+
+// Why a call failed. No failure carries a token.
+enum GitHubFailure is Error = (
+    // A primary or secondary rate limit: wait retry_after seconds (reset is
+    // the Unix second the primary limit resets, or 0).
+    rate_limited(retry_after is int, reset is int, request_id is string),
+    // HTTP 401: a wrong app id or key, or a revoked token.
+    unauthorized(request_id is string),
+    // HTTP 403 for another reason: the installation lacks a permission.
+    forbidden(message is string, request_id is string),
+    // HTTP 404: no such object, or the installation cannot see it.
+    not_found(request_id is string),
+    // HTTP 422: the request does not validate, with GitHub's errors as JSON text.
+    invalid(message is string, errors is string, request_id is string),
+    // Any other failed status.
+    api(status is int, message is string, request_id is string),
+    // No answer in time or a lost connection: a write may or may not have
+    // happened; check before repeating it.
+    unknown(reason is string),
+    // An answer that is not what the API documents, or a key this package
+    // cannot read.
+    malformed(reason is string)
+);
+
+// A GitHub App: its id and private key.
+object GitHubApp {
+    has id, base is string;
+    has key is JwtRsaKey;
+    has client is Exchanging;
+    has timeout is Duration;
+    has clock is Timing;
+
+    // The app app_id (its numeric App ID or its Client ID) with its private
+    // key as PEM text, PKCS#1 (as GitHub gives it) or PKCS#8.
+    GitHubApp(
+        app_id is string,
+        private_key is string,
+        base is string = "https://api.github.com",
+        client is Exchanging = HttpClient(),
+        timeout is Duration = Duration(seconds: 30.rat()),
+        clock is Timing = SystemClock()
+    ) {
+        confirm app_id != "" else throw GitHubFailure.malformed("an empty app id");
+        id = app_id;
+        key = JwtRsaKey(
+            algorithm: JwtAlgorithm.rs256,
+            signing: RsaPrivateKey(pkcs8: SecretBytes(AppKey(private_key).pkcs8()))
+        );
+        self.base = base;
+        self.client = client;
+        self.timeout = timeout;
+        self.clock = clock;
+    }
+
+    // The installation with this id; tokens narrowed to repositories (names
+    // without the owner) and permissions when given, else all the
+    // installation grants.
+    installation(
+        installation_id is int,
+        repositories is @string = [],
+        permissions is @Permission = []
+    ) is Installation {
+        Installation(
+            app: self,
+            id: installation_id,
+            repositories: repositories,
+            permissions: permissions
+        );
+    }
+
+    // The installation that covers owner/repo, its tokens narrowed to that
+    // repository.
+    async installation_for(owner is string, repo is string) is Installation {
+        let found = await self.exchange(
+            Method.get,
+            base + "/repos/" + owner + "/" + repo + "/installation",
+            "Bearer " + self.jwt(),
+            Json()
+        );
+        self.installation(found.json().int("id"), [repo], []);
+    }
+
+    // A JWT for the app: issued a minute ago against clock drift, valid nine
+    // minutes (GitHub allows ten).
+    jwt() is string {
+        let now = self.now();
+        JwtToken(
+            claims: Json(
+                JsonField("iat", now - 60),
+                JsonField("exp", now + 540),
+                JsonField("iss", id)
+            ),
+            key: key
+        ).string();
+    }
+
+    // The Unix second now.
+    now() is int {
+        clock.instant().unix_duration()::Span::seconds.int();
+    }
+
+    // The API's base URL.
+    base() is string {
+        base;
+    }
+
+    // One request, its answer checked: GET when body is null.
+    async exchange(
+        method is Method,
+        url is string,
+        authorization is string,
+        body is Json
+    ) is GitHubAnswer {
+        let headers = Headers(
+            entries: [
+                Header(name: "Authorization", value: authorization),
+                Header(name: "Accept", value: "application/vnd.github+json"),
+                Header(name: "X-GitHub-Api-Version", value: "2022-11-28"),
+                Header(name: "User-Agent", value: "okkama-githubapp")
+            ]
+        );
+        let request = if body.kind() == JsonKind.null_value {
+            Request(url: url, method: method, headers: headers);
+        }
+        else {
+            Request(url: url, method: method, content: JsonBody(body), headers: headers);
+        };
+        let fetched = try {
+            await Within(origin: self.fetched(request), limit: timeout, clock: clock).outcome();
+        }
+        catch e is TimedOut {
+            throw GitHubFailure.unknown("no answer within the timeout");
+        }
+        catch e is Error {
+            throw GitHubFailure.unknown("the connection failed");
+        };
+        fetched.checked(self.now());
+    }
+
+    hidden async fetched(request is Request) is GitHubAnswer {
+        let reply = await client.response(request);
+        GitHubAnswer(
+            status: StatusCode(reply::Head::status).number(),
+            headers: reply::Head::headers,
+            text: await reply.text()
+        );
+    }
+}
+
+// A permission an installation token is narrowed to: a name (issues,
+// pull_requests, contents, …) and a level (read or write).
+object Permission {
+    has name, level is string;
+
+    // name at level.
+    Permission(name is string, level is string) {
+        confirm name != "" && (level == "read" || level == "write")
+            else throw GitHubFailure.malformed("a permission is a name with read or write");
+        self.name = name;
+        self.level = level;
+    }
+
+    // Its member of permissions.
+    field() is JsonField {
+        JsonField(name, level);
+    }
+}
+
+// An installation of the app, with its token cached and renewed.
+object Installation {
+    has app is GitHubApp;
+    has id is int;
+    has repositories is @string;
+    has permissions is @Permission;
+    has token is Atomic<@string>;
+    has expires is Atomic<int>;
+
+    // The installation id of app, tokens narrowed as given.
+    Installation(app is GitHubApp, id is int, repositories is @string, permissions is @Permission) {
+        self.app = app;
+        self.id = id;
+        self.repositories = repositories;
+        self.permissions = permissions;
+        let none_yet is @string = [];
+        token = Atomic(none_yet);
+        expires = Atomic(0);
+    }
+
+    // Its id.
+    id() is int {
+        id;
+    }
+
+    // The repository owner/name through this installation.
+    repository(owner is string, name is string) is Repository {
+        Repository(installation: self, owner: owner, name: name);
+    }
+
+    // An answer to method on url (absolute, or a path under the API) with
+    // body (null for none), authorized by the installation's token.
+    async exchange(method is Method, url is string, body is Json) is GitHubAnswer {
+        let absolute = if url.starts_with("/"): app.base() + url else: url;
+        await app.exchange(method, absolute, "Bearer " + await self.current(), body);
+    }
+
+    // Every item of a list endpoint, following its Link pages, at most limit.
+    async pages(path is string, limit is int) is @Json {
+        let found = Atomic(Json(items: []));
+        let next_url = Atomic(
+            app.base() + path + (if path.contains("?"): "&" else: "?") + "per_page=100"
+        );
+        loop {
+            last if next_url.value() == "" || found.value().size() >= limit;
+            let answer = await self.exchange(Method.get, next_url.value(), Json());
+            confirm answer.json().kind() == JsonKind.array_value
+                else throw GitHubFailure.malformed(path + " is not a list");
+            found.replace(Json(items: found.value().items() + answer.json().items()));
+            next_url.replace(answer.next_page());
+        }
+        let all = found.value().items();
+        if all.size() > limit: all.slice(0, limit) else: all;
+    }
+
+    hidden async current() is string {
+        if token.value().size() > 0 && expires.value() > app.now() + 300 {
+            return token.value()[0];
+        }
+        let narrowed is @JsonField = if repositories.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("repositories", Json(items: repositories.map() -> name {
+                Json(name);
+            }))];
+        };
+        let limited is @JsonField = if permissions.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("permissions", Json(fields: permissions.map() -> permission {
+                permission.field();
+            }))];
+        };
+        let issued = await app.exchange(
+            Method.post,
+            app.base() + "/app/installations/" + id.string() + "/access_tokens",
+            "Bearer " + app.jwt(),
+            Json(fields: narrowed + limited)
+        );
+        confirm issued.json().kind() == JsonKind.object_value && issued.json().has("token")
+            else throw GitHubFailure.malformed("an access token answer without token");
+        // Tokens last an hour; counted from now, not from GitHub's clock.
+        expires.replace(app.now() + 3600);
+        token.replace([issued.json().text("token")]);
+        token.value()[0];
+    }
+}
+
+// A repository, through an installation.
+object Repository {
+    has installation is Installation;
+    has owner, name is string;
+
+    // owner/name through installation.
+    Repository(installation is Installation, owner is string, name is string) {
+        self.installation = installation;
+        self.owner = owner;
+        self.name = name;
+    }
+
+    // Its issues in state (open, closed, all), pull requests left out, at most limit.
+    async issues(state is string = "open", limit is int = 1000) is @Issue {
+        (await installation.pages(self.path("/issues?state=" + state), limit)).filter() -> item {
+            !item.has("pull_request");
+        }.map() -> item {
+            Issue(item);
+        };
+    }
+
+    // The issue number.
+    async issue(number is int) is Issue {
+        Issue(
+            (await installation.exchange(
+                Method.get,
+                self.path("/issues/" + number.string()),
+                Json()
+            )).json()
+        );
+    }
+
+    // A new issue with title, body and labels.
+    async create_issue(title is string, body is string = "", labels is @string = []) is Issue {
+        let labelled is @JsonField = if labels.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("labels", Json(items: labels.map() -> label {
+                Json(label);
+            }))];
+        };
+        let answer = await installation.exchange(
+            Method.post,
+            self.path("/issues"),
+            Json(fields: [JsonField("title", title), JsonField("body", body)] + labelled)
+        );
+        Issue(answer.json());
+    }
+
+    // A comment with body on the issue or pull request number.
+    async comment(number is int, body is string) is IssueComment {
+        let answer = await installation.exchange(
+            Method.post,
+            self.path("/issues/" + number.string() + "/comments"),
+            Json(JsonField("body", body))
+        );
+        IssueComment(answer.json());
+    }
+
+    // Adds labels to the issue or pull request number; all its labels after.
+    async label(number is int, labels is @string) is @string {
+        let answer = await installation.exchange(
+            Method.post,
+            self.path("/issues/" + number.string() + "/labels"),
+            Json(JsonField("labels", Json(items: labels.map() -> label {
+                Json(label);
+            })))
+        );
+        confirm answer.json().kind() == JsonKind.array_value
+            else throw GitHubFailure.malformed("labels that are not a list");
+        answer.json().items().map() -> label {
+            label.text("name");
+        };
+    }
+
+    // Its pull requests in state (open, closed, all), at most limit.
+    async pulls(state is string = "open", limit is int = 1000) is @PullRequest {
+        (await installation.pages(self.path("/pulls?state=" + state), limit)).map() -> item {
+            PullRequest(item);
+        };
+    }
+
+    // The pull request number.
+    async pull(number is int) is PullRequest {
+        PullRequest((await installation.exchange(
+            Method.get,
+            self.path("/pulls/" + number.string()),
+            Json()
+        ))
+            .json());
+    }
+
+    hidden path(rest is string) is string {
+        "/repos/" + owner + "/" + name + rest;
+    }
+}
+
+// An issue.
+object Issue {
+    has json is Json;
+
+    // The issue object.
+    Issue(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("number")
+            else throw GitHubFailure.malformed("an issue without number");
+        self.json = json;
+    }
+
+    // Its number.
+    number() is int {
+        json.int("number");
+    }
+
+    // Its title.
+    title() is string {
+        GitHubText(json).of("title");
+    }
+
+    // Its body, or "".
+    body() is string {
+        GitHubText(json).of("body");
+    }
+
+    // open or closed.
+    state() is string {
+        GitHubText(json).of("state");
+    }
+
+    // Its label names.
+    labels() is @string {
+        if json.has("labels") && json.get("labels").kind() == JsonKind.array_value {
+            json.list("labels").map() -> label {
+                GitHubText(label).of("name");
+            };
+        }
+        else {
+            [];
+        }
+    }
+
+    // Who opened it.
+    author() is string {
+        if json.has("user") && json.get("user").kind() == JsonKind.object_value {
+            GitHubText(json.get("user")).of("login");
+        }
+        else {
+            "";
+        }
+    }
+
+    // Its page.
+    url() is string {
+        GitHubText(json).of("html_url");
+    }
+}
+
+// A pull request.
+object PullRequest {
+    has json is Json;
+
+    // The pull request object.
+    PullRequest(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("number")
+            else throw GitHubFailure.malformed("a pull request without number");
+        self.json = json;
+    }
+
+    // Its number.
+    number() is int {
+        json.int("number");
+    }
+
+    // Its title.
+    title() is string {
+        GitHubText(json).of("title");
+    }
+
+    // open or closed.
+    state() is string {
+        GitHubText(json).of("state");
+    }
+
+    // Whether it is a draft.
+    draft() is bool {
+        json.maybe("draft").boolean() else false;
+    }
+
+    // Whether it was merged (known on a single pull request, false in lists).
+    merged() is bool {
+        json.maybe("merged").boolean() else false;
+    }
+
+    // The branch it comes from.
+    head() is string {
+        if json.has("head"): GitHubText(json.get("head")).of("ref") else: "";
+    }
+
+    // The branch it goes into.
+    base() is string {
+        if json.has("base"): GitHubText(json.get("base")).of("ref") else: "";
+    }
+
+    // Its page.
+    url() is string {
+        GitHubText(json).of("html_url");
+    }
+}
+
+// A comment on an issue or pull request.
+object IssueComment {
+    has json is Json;
+
+    // The comment object.
+    IssueComment(json is Json) {
+        confirm json.kind() == JsonKind.object_value && json.has("id")
+            else throw GitHubFailure.malformed("a comment without id");
+        self.json = json;
+    }
+
+    // Its id.
+    id() is int {
+        json.int("id");
+    }
+
+    // Its body.
+    body() is string {
+        GitHubText(json).of("body");
+    }
+
+    // Its page.
+    url() is string {
+        GitHubText(json).of("html_url");
+    }
+}
+
+// Why a webhook delivery was refused.
+enum WebhookFailure is Error = (
+    // No X-Hub-Signature-256 header.
+    unsigned,
+    // The signature does not match: another secret, or a changed body.
+    mismatch,
+    // No event name or delivery id, or a body that is not JSON.
+    malformed(reason is string)
+);
+
+// Verifies webhook deliveries with the app's webhook secret.
+object GitHubWebhook {
+    has secret is string;
+
+    // The webhook secret set in the app's settings.
+    GitHubWebhook(secret is string) {
+        confirm secret != "" else throw WebhookFailure.malformed("an empty webhook secret");
+        self.secret = secret;
+    }
+
+    // The event of a delivery: the X-Hub-Signature-256, X-GitHub-Event and
+    // X-GitHub-Delivery headers ("" when absent) and the raw body, exactly
+    // as received.
+    event(signature is string, name is string, delivery is string, body is @byte) is GitHubEvent {
+        confirm signature != "" else throw WebhookFailure.unsigned;
+        confirm signature.starts_with("sha256=") else throw WebhookFailure.mismatch;
+        let given = try {
+            HexDecoded(signature.slice(7, signature.length())).bytes();
+        }
+        catch e is Error {
+            throw WebhookFailure.mismatch;
+        };
+        let expected = Hmac(HmacHash.sha256, SecretBytes(Utf8Encoded(secret).bytes()), body)
+            .bytes();
+        confirm given.size() == expected.size() && ConstantTimeEqual(given, expected).matches()
+            else throw WebhookFailure.mismatch;
+        confirm name != "" && delivery != ""
+            else throw WebhookFailure.malformed(
+                "a delivery without X-GitHub-Event or X-GitHub-Delivery"
+            );
+        let parsed = try {
+            ParsedJson(body).root();
+        }
+        catch e is Error {
+            throw WebhookFailure.malformed("a body that is not JSON");
+        };
+        GitHubEvent(name: name, delivery: delivery, json: parsed);
+    }
+}
+
+// A webhook event.
+object GitHubEvent {
+    has name, delivery is string;
+    has json is Json;
+
+    // The event name with its delivery id and payload.
+    GitHubEvent(name is string, delivery is string, json is Json) {
+        confirm json.kind() == JsonKind.object_value
+            else throw WebhookFailure.malformed("a payload that is not an object");
+        self.name = name;
+        self.delivery = delivery;
+        self.json = json;
+    }
+
+    // The event (issues, issue_comment, pull_request, ping, …).
+    name() is string {
+        name;
+    }
+
+    // The delivery's id, the key for deduplication.
+    delivery() is string {
+        delivery;
+    }
+
+    // The action (opened, closed, created, …), or "".
+    action() is string {
+        GitHubText(json).of("action");
+    }
+
+    // The installation it came through, or 0.
+    installation() is int {
+        if json.has("installation"): json.get("installation").maybe("id").int() else 0 else: 0;
+    }
+
+    // The repository's owner/name, or "".
+    repository() is string {
+        if json.has("repository"): GitHubText(json.get("repository")).of("full_name") else: "";
+    }
+
+    // Who triggered it, or "".
+    sender() is string {
+        if json.has("sender"): GitHubText(json.get("sender")).of("login") else: "";
+    }
+
+    // The issue of an issues or issue_comment event.
+    issue() is Issue {
+        confirm json.has("issue") else throw WebhookFailure.malformed(name + " has no issue");
+        Issue(json.get("issue"));
+    }
+
+    // The pull request of a pull_request event.
+    pull() is PullRequest {
+        confirm json.has("pull_request")
+            else throw WebhookFailure.malformed(name + " has no pull request");
+        PullRequest(json.get("pull_request"));
+    }
+
+    // The whole payload.
+    payload() is Json {
+        json;
+    }
+}
+
+// The delivery ids processed so far, the last capacity of them. It lives in
+// memory: a service with several instances or restarts records ids in its
+// database instead.
+object ProcessedDeliveries {
+    has capacity is int;
+    has ids is Atomic<@string>;
+
+    // Remembers the last capacity ids.
+    ProcessedDeliveries(capacity is int = 10000) {
+        confirm capacity > 0 else throw WebhookFailure.malformed("capacity must be positive");
+        self.capacity = capacity;
+        let none_yet is @string = [];
+        ids = Atomic(none_yet);
+    }
+
+    // Whether event's delivery is new; a new one is recorded at once.
+    first(event is GitHubEvent) is bool {
+        let known = ids.value();
+        if known.contains(event.delivery()) {
+            return false;
+        }
+        let kept = if known.size() >= capacity: known.slice(
+            known.size() - capacity + 1,
+            known.size()
+        ) else: known;
+        ids.replace(kept + [event.delivery()]);
+        true;
+    }
+
+    // Forgets event's delivery, so a redelivery is processed: for work that failed.
+    forget(event is GitHubEvent) is void {
+        ids.replace(ids.value().filter() -> id {
+            id != event.delivery();
+        });
+    }
+}
+
+// What to do with each new event.
+role GitHubEventHandling {
+    // Processes event; a throw makes the endpoint answer 500. GitHub waits
+    // ten seconds for an answer: keep it short and enqueue long work.
+    async handled(event is GitHubEvent) is void;
+}
+
+// A webhook endpoint: 401 to a delivery that is not signed with the secret,
+// 400 to one that is not an event, 200 at once to a delivery already
+// processed, and otherwise the event to events and 200 (500 when it throws).
+object GitHubWebhookHandling does Handling {
+    has webhook is GitHubWebhook;
+    has events is GitHubEventHandling;
+    has processed is ProcessedDeliveries;
+
+    // Deliveries checked by webhook, deduplicated by processed, given to events.
+    GitHubWebhookHandling(
+        webhook is GitHubWebhook,
+        events is GitHubEventHandling,
+        processed is ProcessedDeliveries = ProcessedDeliveries()
+    ) {
+        self.webhook = webhook;
+        self.events = events;
+        self.processed = processed;
+    }
+
+    // Answers one delivery.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.bytes(26214400);
+        let headers = request::Head::headers;
+        let signature = headers.maybe("X-Hub-Signature-256").text() else "";
+        let name = headers.maybe("X-GitHub-Event").text() else "";
+        let delivery = headers.maybe("X-GitHub-Delivery").text() else "";
+        let checked = try {
+            webhook.event(signature, name, delivery, body);
+            "";
+        }
+        catch WebhookFailure.unsigned {
+            "unsigned";
+        }
+        catch WebhookFailure.mismatch {
+            "unsigned";
+        }
+        catch WebhookFailure.malformed(_reason) {
+            "malformed";
+        };
+        if checked == "unsigned" {
+            return self.answered(401, "unsigned");
+        }
+        if checked == "malformed" {
+            return self.answered(400, "malformed");
+        }
+        let event = webhook.event(signature, name, delivery, body);
+        if !processed.first(event) {
+            return self.answered(200, "duplicate");
+        }
+        let failed = try {
+            await events.handled(event);
+            false;
+        }
+        catch e is Error {
+            true;
+        };
+        if failed {
+            processed.forget(event);
+            return self.answered(500, "failed");
+        }
+        self.answered(200, "ok");
+    }
+
+    hidden answered(status is int, text is string) is HandlingResult {
+        ResponseHandling(Response(status: StatusCode(status).status(), content: TextBody(text)));
+    }
+}
+
+// An answer of the API.
+object GitHubAnswer {
+    has status is int;
+    has headers is Headers;
+    has text is string;
+    has parsed is Json;
+
+    // The status, headers and body text.
+    GitHubAnswer(status is int, headers is Headers, text is string) {
+        self.status = status;
+        self.headers = headers;
+        self.text = text;
+        parsed = try {
+            if text == "": Json() else: ParsedJson(text).root();
+        }
+        catch e is Error {
+            Json();
+        };
+    }
+
+    // The body.
+    json() is Json {
+        parsed;
+    }
+
+    // The URL of the next page from the Link header, or "".
+    next_page() is string {
+        let link = headers.maybe("Link").text() else "";
+        let next_links is @string = link.split(",").filter() -> part {
+            part.contains("rel=\"next\"") && part.contains("<") && part.contains(">");
+        }.map() -> part {
+            part.split("<")[1].split(">")[0];
+        };
+        if next_links.size() > 0: next_links[0] else: "";
+    }
+
+    // This answer when it succeeded, or the failure it is; now is the Unix second.
+    checked(now is int) is GitHubAnswer {
+        if status >= 200 && status < 300 {
+            return self;
+        }
+        let request = headers.maybe("X-GitHub-Request-Id").text() else "";
+        let message = if parsed.kind() == JsonKind.object_value {
+            GitHubText(parsed).of("message");
+        }
+        else {
+            "";
+        };
+        let remaining = headers.maybe("x-ratelimit-remaining").text() else "";
+        let wait = self.number("retry-after");
+        if (status == 403 || status == 429) && (remaining == "0" || wait > 0) {
+            let reset = self.number("x-ratelimit-reset");
+            let until_reset = if reset > now: reset - now else: 0;
+            throw GitHubFailure.rate_limited(if wait > 0: wait else: until_reset, reset, request);
+        }
+        if status == 401 {
+            throw GitHubFailure.unauthorized(request);
+        }
+        if status == 403 {
+            throw GitHubFailure.forbidden(message, request);
+        }
+        if status == 404 {
+            throw GitHubFailure.not_found(request);
+        }
+        if status == 422 {
+            let errors = if parsed.kind() == JsonKind.object_value && parsed.has("errors") {
+                parsed.get("errors").string();
+            }
+            else {
+                "";
+            };
+            throw GitHubFailure.invalid(message, errors, request);
+        }
+        throw GitHubFailure.api(
+            status,
+            if message == "": "HTTP " + status.string() else: message,
+            request
+        );
+    }
+
+    hidden number(name is string) is int {
+        try {
+            Number(headers.maybe(name).text() else "0").int();
+        }
+        catch e is Error {
+            0;
+        };
+    }
+}
+
+// An app's private key as PKCS#8 DER, from a PKCS#1 (RSA PRIVATE KEY) or
+// PKCS#8 (PRIVATE KEY) PEM block.
+hidden object AppKey {
+    has pem is string;
+
+    AppKey(pem is string) {
+        self.pem = pem;
+    }
+
+    pkcs8() is @byte {
+        let kind = try {
+            PemBlock(pem).kind();
+        }
+        catch e is Error {
+            throw GitHubFailure.malformed("a private key that is not PEM");
+        };
+        let der = try {
+            PemBlock(pem).bytes();
+        }
+        catch e is Error {
+            throw GitHubFailure.malformed("a private key that is not PEM");
+        };
+        if kind == "PRIVATE KEY" {
+            return der;
+        }
+        confirm kind == "RSA PRIVATE KEY"
+            else throw GitHubFailure.malformed(
+                "a private key that is neither RSA PRIVATE KEY nor PRIVATE KEY"
+            );
+        // PrivateKeyInfo: version 0, the rsaEncryption AlgorithmIdentifier
+        // (OID 1.2.840.113549.1.1.1, NULL), the PKCS#1 key as an OCTET STRING.
+        let pkcs1 = der;
+        let version is @byte = [2, 1, 0].map() -> n {
+            n.byte();
+        };
+        let algorithm is @byte = [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0]
+            .map() -> n {
+                n.byte();
+            };
+        let octets is @byte = [4.byte()] + DerLength(pkcs1.size()).bytes() + pkcs1;
+        let inner = version + algorithm + octets;
+        [48.byte()] + DerLength(inner.size()).bytes() + inner;
+    }
+}
+
+// A DER length.
+hidden object DerLength {
+    has size is int;
+
+    DerLength(size is int) {
+        self.size = size;
+    }
+
+    bytes() is @byte {
+        if size < 128 {
+            [size.byte()];
+        }
+        else if size < 256 {
+            [129.byte(), size.byte()];
+        }
+        else {
+            [130.byte(), ((size >> 8) & 255).byte(), (size & 255).byte()];
+        }
+    }
+}
+
+// A string member of an object, or "" when it is absent, null or not a string.
+hidden object GitHubText {
+    has json is Json;
+
+    GitHubText(json is Json) {
+        self.json = json;
+    }
+
+    of(name is string) is string {
+        if json.kind() == JsonKind.object_value
+            && json.has(name)
+            && json.get(name).kind() == JsonKind.string_value {
+            json.text(name);
+        }
+        else {
+            "";
+        }
+    }
+}
+
+test "a webhook delivery is accepted only when signed with the secret" {
+    let webhook = GitHubWebhook("It's a Secret to Everybody");
+    // GitHub's documented example: the payload "Hello, World!" and its signature.
+    let body = Utf8Encoded("Hello, World!").bytes();
+    let signature = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+    let refused = (header is string, data is @byte, name is string, delivery is string) is string {
+        try {
+            webhook.event(header, name, delivery, data).name();
+        }
+        catch WebhookFailure.unsigned {
+            "unsigned";
+        }
+        catch WebhookFailure.mismatch {
+            "mismatch";
+        }
+        catch WebhookFailure.malformed(reason) {
+            reason;
+        };
+    };
+    test.is(refused(signature, body, "ping", "d-1"), "a body that is not JSON");
+    test.is(refused(signature, Utf8Encoded("Hello, World?").bytes(), "ping", "d-1"), "mismatch");
+    test.is(refused("", body, "ping", "d-1"), "unsigned");
+    test.is(refused("sha1=757107", body, "ping", "d-1"), "mismatch");
+    test.is(refused("sha256=zz", body, "ping", "d-1"), "mismatch");
+    test.is(
+        refused(signature, body, "", "d-1"),
+        "a delivery without X-GitHub-Event or X-GitHub-Delivery"
+    );
+    let payload = Utf8Encoded(
+        "{\"action\":\"opened\",\"issue\":{\"number\":7,\"title\":\"Bug\"},\"repository\":{\"full_name\":\"acme/widgets\"},\"installation\":{\"id\":42},\"sender\":{\"login\":\"ada\"}}"
+    ).bytes();
+    let signed = "sha256=" + Hmac(
+        HmacHash.sha256,
+        SecretBytes(Utf8Encoded("It's a Secret to Everybody").bytes()),
+        payload
+    ).hex();
+    let event = webhook.event(signed, "issues", "d-2", payload);
+    test.is(
+        event.action() + " " + event.repository() + " " + event.sender(),
+        "opened acme/widgets ada"
+    );
+    test.is(event.installation(), 42);
+    test.is(event.issue().number(), 7);
+}
+
+test "the next page comes from the Link header" {
+    let answer = GitHubAnswer(
+        status: 200,
+        headers: Headers(
+            Header(
+                name: "Link",
+                value: "<https://api.github.com/repositories/1/issues?page=2>; rel=\"next\", <https://api.github.com/repositories/1/issues?page=5>; rel=\"last\""
+            )
+        ),
+        text: "[]"
+    );
+    test.is(answer.next_page(), "https://api.github.com/repositories/1/issues?page=2");
+    test.is(GitHubAnswer(status: 200, headers: Headers(), text: "[]").next_page(), "");
+    test.is(DerLength(127).bytes().size(), 1);
+    test.is(
+        DerLength(200).bytes().map() -> b {
+            b.int();
+        },
+        [129, 200]
+    );
+    test.is(
+        DerLength(1190).bytes().map() -> b {
+            b.int();
+        },
+        [130, 4, 166]
+    );
+}
+
+test "throttling and refusals are typed and carry no token" {
+    let limited = (status is int, headers is Headers) is string {
+        try {
+            GitHubAnswer(
+                status: status,
+                headers: headers,
+                text: "{\"message\":\"API rate limit exceeded\"}"
+            ).checked(1000);
+            "ok";
+        }
+        catch GitHubFailure.rate_limited(wait, reset, request) {
+            "rate_limited " + wait.string() + " " + reset.string() + " " + request;
+        }
+        catch GitHubFailure.forbidden(message, _request) {
+            "forbidden " + message;
+        };
+    };
+    test.is(
+        limited(
+            403,
+            Headers(
+                entries: [
+                    Header(name: "x-ratelimit-remaining", value: "0"),
+                    Header(name: "x-ratelimit-reset", value: "1030"),
+                    Header(name: "X-GitHub-Request-Id", value: "r-1")
+                ]
+            )
+        ),
+        "rate_limited 30 1030 r-1"
+    );
+    test.is(limited(429, Headers(Header(name: "retry-after", value: "60"))), "rate_limited 60 0 ");
+    test.is(limited(403, Headers()), "forbidden API rate limit exceeded");
+}
