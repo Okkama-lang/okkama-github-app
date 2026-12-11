@@ -1,0 +1,81 @@
+module quickstart;
+
+// Reads a repository as a GitHub App: finds the installation that covers it,
+// then lists its open issues and pull requests, every page. GITHUB_APP_ID is
+// the App ID (or Client ID); GITHUB_APP_PRIVATE_KEY_FILE the private key
+// file GitHub gave you; GITHUB_API_BASE another endpoint (the tests' fake).
+// The repository, owner/name, is the first argument.
+
+import "pkg/githubapp/src/githubapp" take GitHubApp, GitHubFailure;
+import "http/client" take HttpClient;
+import "http/endpoint" take AllEndpoints;
+import "os/environment" take Environment;
+import "cli/arguments" take ProcessArguments;
+import "fs/file" take File, FileMode;
+import "fs/path" take Path;
+import "io/stdout" take Stdout, Stderr;
+
+async main() is int {
+    let environment = Environment();
+    let key = File(
+        path: Path(environment.text("GITHUB_APP_PRIVATE_KEY_FILE")),
+        mode: FileMode.reading
+    )
+        .text()
+        .content();
+    let app = GitHubApp(
+        app_id: environment.text("GITHUB_APP_ID"),
+        private_key: key,
+        base: environment.maybe("GITHUB_API_BASE").text() else "https://api.github.com",
+        client: HttpClient(endpoints: AllEndpoints())
+    );
+    let arguments = ProcessArguments().strings();
+    let full_name = if arguments.size() > 0: arguments[0] else: "octocat/hello-world";
+    let parts = full_name.split("/");
+    let out = Stdout();
+    try {
+        let installation = await app.installation_for(parts[0], parts[1]);
+        out.writeln(full_name, " through installation ", installation.id().string());
+        let repo = installation.repository(parts[0], parts[1]);
+        let issues = await repo.issues();
+        out.writeln("open issues: ", issues.size().string());
+        for issues -> issue {
+            out.writeln(
+                "  #",
+                issue.number().string(),
+                " ",
+                issue.title(),
+                " (",
+                issue.labels().join(", "),
+                ")"
+            );
+        }
+        let pulls = await repo.pulls();
+        out.writeln("open pull requests: ", pulls.size().string());
+        for pulls -> pull {
+            let kind = if pull.draft(): "draft, " else: "";
+            out.writeln(
+                "  #",
+                pull.number().string(),
+                " ",
+                pull.title(),
+                " (",
+                kind,
+                pull.head(),
+                " -> ",
+                pull.base(),
+                ")"
+            );
+        }
+        0;
+    }
+    catch GitHubFailure.rate_limited(wait, _reset, request) {
+        Stderr().writeln("rate limited: retry in ", wait.string(), " s (", request, ")");
+        2;
+    }
+    catch GitHubFailure.not_found(request) {
+        Stderr()
+            .writeln(full_name, " not found, or the app is not installed there (", request, ")");
+        1;
+    };
+}

@@ -1,0 +1,26 @@
+module keys;
+
+// A throwaway RSA key for the tests, made with openssl and never registered
+// with GitHub: the app's private key as GitHub gives it (PKCS#1), the same
+// key as PKCS#8, and its public half, which the fake checks JWTs with.
+
+// The test keys.
+object TestKeys {
+    // The keys.
+    TestKeys();
+
+    // The private key, PKCS#1 (RSA PRIVATE KEY).
+    pkcs1() is string {
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpQIBAAKCAQEAuLNlhWc/l/x9XxbW7Kd31poKpwUlUKdm0E0V8Q1S85Q8SIV7\nvwoP4mnfm5PzLO/GWkAn8BYK8KzsO0/53vqG/0dlwdUllMW6SK+4jYrFD56tqJ1j\nZBLl1BS8sNYahcl0eWf9LD0JRwU11sN/Wuc914bj7XADOR+3hlJq/IYrKXkhBWy1\nQZsbYYnZg1oOAOvZZAf3biotFAwT5M8sUbIKrX71qqQnsLRW4wG9qwL+D0fFRw2x\n/ngz/aNxzkGSffR2SQfnCgemiiDabBob5Ab/aFlp/fdj+ojVTMjN8Xz88Hoj4dB3\nxY52cW+jXoosYZtNH59UAbf00lFD6tdmxk0XTwIDAQABAoIBAAox0gyxojpKtBt8\n2z1nZknwvrMb/u9GDiVj29jY72yFEL6//2XlXEhsUkH4F0KyXrRkjiUbp7GZGdY8\nQoJ4OYilnDboA5GunZWdfVudU+XaJaOvlujTJ4mz4KZcwEyveJUAPw0jYVELjJPf\naTbPRK6SF3U86ttK+4pCdP1Ij+FTYjN1ioEZtNDsXoH8yrapJ/8k6Hh2eSr+K+QZ\nYK2vpGb6LDEy4SGK8+acB2Fmn+SfPJNZlp/088GT4MzM0BAXQFk78C2rcoXxTOrE\nWdXc0JZR0VLwKJ7HZ0P6NKeI0khjOgWo2d7EiltIdgJWtLKesKG3O86kALxJuwpn\n959PqwECgYEA520mNSIkc1A9m3usg8U68hLYaHdk8nx4bmJlWZQlZVbCZgKspNC/\nNqvs9MxpONh+Ie+fVjlggAH9+6T2Q3IeWGfjFsW5YMdF1/5Xnq3XUzycfiUnllGI\n0FzSXT3dfR4sU5Hm3SOm2G6FrUNCB1600GCNubyEC35giVzbbdrztS8CgYEAzFAb\nncD+ZmUx3JPaT8S2MDyNGNJsCYPm85LWMDk7ublZiprqm5FBRFbKkiI1qBwlLWWG\nwKBSamQ5QCOc3plUz88ZxIvzrDuOF4+Ln38gx2huJ86EECpFs4xO59mj5mZv/Yrf\nim3uJJT5KAOL9q5NZKfdmLjm9Ro0tz4Jaqy+d+ECgYEApDaAAP3MDYLnZDd6bzn5\nHKIgquflWmbV8cWiEtEbQ/AvGsFVDdINjFasWfvdwfdkcOIeFsm53rsLJI+mKq+E\nNsjoi1UbuD9OIPiZ5b+G5cpBZQUqNPB/+xGSN5VZX5mUbGw/+7R7hGHQOuRZqu8Z\nsC6DAkNxEtLG31FjZm0RtwMCgYEAq/8oMHae845vGlTxrMNZ6GOhGGtT/fKngxdy\n7qfPyrrpUVC2/f2bJy+1Wq4n43zGI2Bbv1934g67T25ric0k48hh1d9HZA/Cv7zc\n+oloC9azHRmyfXVIti0A5BeI7dYAoz28j+mZV/x9f5z0v9beWkUivIW0EFReWoCE\nJuSDd6ECgYEAs/zy5OGm7Bj9Tbp9c1W7ZGu8ZWyUo+mO0royBpnDiPVO0SHRaOGN\noRFRY9R5KoZuM7TOGnxfVctzMXjBhya6DsK6u9ivXoDXd7YLddb1mfH/hjUt8UmR\nL5HORi/A7GwtORRxK8lfpysIImmApTUuYuE4zmxKCYdpe1Hee2FnBsI=\n-----END RSA PRIVATE KEY-----\n";
+    }
+
+    // The same key, PKCS#8 (PRIVATE KEY).
+    pkcs8() is string {
+        "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC4s2WFZz+X/H1f\nFtbsp3fWmgqnBSVQp2bQTRXxDVLzlDxIhXu/Cg/iad+bk/Ms78ZaQCfwFgrwrOw7\nT/ne+ob/R2XB1SWUxbpIr7iNisUPnq2onWNkEuXUFLyw1hqFyXR5Z/0sPQlHBTXW\nw39a5z3XhuPtcAM5H7eGUmr8hispeSEFbLVBmxthidmDWg4A69lkB/duKi0UDBPk\nzyxRsgqtfvWqpCewtFbjAb2rAv4PR8VHDbH+eDP9o3HOQZJ99HZJB+cKB6aKINps\nGhvkBv9oWWn992P6iNVMyM3xfPzweiPh0HfFjnZxb6Neiixhm00fn1QBt/TSUUPq\n12bGTRdPAgMBAAECggEACjHSDLGiOkq0G3zbPWdmSfC+sxv+70YOJWPb2NjvbIUQ\nvr//ZeVcSGxSQfgXQrJetGSOJRunsZkZ1jxCgng5iKWcNugDka6dlZ19W51T5dol\no6+W6NMnibPgplzATK94lQA/DSNhUQuMk99pNs9ErpIXdTzq20r7ikJ0/UiP4VNi\nM3WKgRm00OxegfzKtqkn/yToeHZ5Kv4r5Blgra+kZvosMTLhIYrz5pwHYWaf5J88\nk1mWn/TzwZPgzMzQEBdAWTvwLatyhfFM6sRZ1dzQllHRUvAonsdnQ/o0p4jSSGM6\nBajZ3sSKW0h2Ala0sp6wobc7zqQAvEm7Cmf3n0+rAQKBgQDnbSY1IiRzUD2be6yD\nxTryEthod2TyfHhuYmVZlCVlVsJmAqyk0L82q+z0zGk42H4h759WOWCAAf37pPZD\nch5YZ+MWxblgx0XX/leerddTPJx+JSeWUYjQXNJdPd19HixTkebdI6bYboWtQ0IH\nXrTQYI25vIQLfmCJXNtt2vO1LwKBgQDMUBudwP5mZTHck9pPxLYwPI0Y0mwJg+bz\nktYwOTu5uVmKmuqbkUFEVsqSIjWoHCUtZYbAoFJqZDlAI5zemVTPzxnEi/OsO44X\nj4uffyDHaG4nzoQQKkWzjE7n2aPmZm/9it+Kbe4klPkoA4v2rk1kp92YuOb1GjS3\nPglqrL534QKBgQCkNoAA/cwNgudkN3pvOfkcoiCq5+VaZtXxxaIS0RtD8C8awVUN\n0g2MVqxZ+93B92Rw4h4Wybneuwskj6Yqr4Q2yOiLVRu4P04g+Jnlv4blykFlBSo0\n8H/7EZI3lVlfmZRsbD/7tHuEYdA65Fmq7xmwLoMCQ3ES0sbfUWNmbRG3AwKBgQCr\n/ygwdp7zjm8aVPGsw1noY6EYa1P98qeDF3Lup8/KuulRULb9/ZsnL7VarifjfMYj\nYFu/X3fiDrtPbmuJzSTjyGHV30dkD8K/vNz6iWgL1rMdGbJ9dUi2LQDkF4jt1gCj\nPbyP6ZlX/H1/nPS/1t5aRSK8hbQQVF5agIQm5IN3oQKBgQCz/PLk4absGP1Nun1z\nVbtka7xlbJSj6Y7SujIGmcOI9U7RIdFo4Y2hEVFj1Hkqhm4ztM4afF9Vy3MxeMGH\nJroOwrq72K9egNd3tgt11vWZ8f+GNS3xSZEvkc5GL8DsbC05FHEryV+nKwgiaYCl\nNS5i4TjObEoJh2l7Ud57YWcGwg==\n-----END PRIVATE KEY-----\n";
+    }
+
+    // The public key (PUBLIC KEY).
+    public() is string {
+        "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuLNlhWc/l/x9XxbW7Kd3\n1poKpwUlUKdm0E0V8Q1S85Q8SIV7vwoP4mnfm5PzLO/GWkAn8BYK8KzsO0/53vqG\n/0dlwdUllMW6SK+4jYrFD56tqJ1jZBLl1BS8sNYahcl0eWf9LD0JRwU11sN/Wuc9\n14bj7XADOR+3hlJq/IYrKXkhBWy1QZsbYYnZg1oOAOvZZAf3biotFAwT5M8sUbIK\nrX71qqQnsLRW4wG9qwL+D0fFRw2x/ngz/aNxzkGSffR2SQfnCgemiiDabBob5Ab/\naFlp/fdj+ojVTMjN8Xz88Hoj4dB3xY52cW+jXoosYZtNH59UAbf00lFD6tdmxk0X\nTwIDAQAB\n-----END PUBLIC KEY-----\n";
+    }
+}

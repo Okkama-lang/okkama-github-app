@@ -1,0 +1,411 @@
+module app_suite;
+
+// The app against the fake of tests/fake.ok on 127.0.0.1: installation
+// tokens (narrowed, cached, renewed), pagination, issue and pull request
+// reads and writes, throttling and refusals without tokens in them, and a
+// webhook endpoint with duplicate deliveries, forged signatures and failed
+// work. No real key and no network beyond 127.0.0.1.
+
+import "fake" take FakeGitHub;
+import "keys" take TestKeys;
+import "pkg/githubapp/src/githubapp" take GitHubApp, Installation, Permission, GitHubFailure,
+    GitHubWebhook, GitHubWebhookHandling, GitHubEventHandling, GitHubEvent;
+import "http/server" take HttpServer;
+import "http/server_policy" take ServerPolicy;
+import "http/handler" take Handling;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "http/message" take Request;
+import "http/method" take Method;
+import "http/body" take BytesBody;
+import "http/header" take Headers, Header;
+import "http/status" take StatusCode;
+import "net/tcp" take TcpListening;
+import "crypto/hmac" take Hmac, HmacHash;
+import "crypto/secret" take SecretBytes;
+import "encoding/utf" take Utf8Encoded;
+import "time/clock" take Timing, SystemClock, Instant, MonotonicInstant;
+import "time/duration" take Duration;
+import "async/atomic" take Atomic;
+
+// The system clock moved by a number of seconds that a test can step.
+hidden object SteppedClock does Timing {
+    has offset is Atomic<int>;
+
+    SteppedClock() {
+        offset = Atomic(0);
+    }
+
+    step(seconds is int) is void {
+        offset.replace(offset.value() + seconds);
+    }
+
+    instant() is Instant {
+        let now = SystemClock().instant().unix_duration()::Span::seconds.int();
+        Instant(origin: Duration(seconds: (now + offset.value()).rat()));
+    }
+
+    monotonic_instant() is MonotonicInstant {
+        SystemClock().monotonic_instant();
+    }
+
+    async wait(duration is Duration) is void {
+        await SystemClock().wait(duration);
+    }
+}
+
+// A clock stopped at a Unix second.
+hidden object FixedClock does Timing {
+    has second is int;
+
+    FixedClock(second is int) {
+        self.second = second;
+    }
+
+    instant() is Instant {
+        Instant(origin: Duration(seconds: second.rat()));
+    }
+
+    monotonic_instant() is MonotonicInstant {
+        MonotonicInstant(Duration(seconds: second.rat()));
+    }
+
+    async wait(duration is Duration) is void {}
+}
+
+hidden object Fixture {
+    has server is HttpServer;
+    has api is FakeGitHub;
+
+    Fixture(server is HttpServer, api is FakeGitHub) {
+        self.server = server;
+        self.api = api;
+    }
+
+    app(private_key is string, clock is Timing, timeout is Duration) is GitHubApp {
+        GitHubApp(
+            app_id: "12345",
+            private_key: private_key,
+            base: "http://127.0.0.1:" + server::Local::port.string(),
+            client: HttpClient(endpoints: LoopbackEndpoints()),
+            timeout: timeout,
+            clock: clock
+        );
+    }
+
+    app() is GitHubApp {
+        self.app(TestKeys().pkcs1(), SystemClock(), Duration(seconds: 10.rat()));
+    }
+
+    api() is FakeGitHub {
+        api;
+    }
+
+    port() is int {
+        server::Local::port;
+    }
+
+    async close() is void {
+        await server.drain(limit: Duration(seconds: 10.rat()));
+    }
+}
+
+hidden object Servers {
+    Servers();
+
+    async started(handling is Handling) is HttpServer {
+        HttpServer(
+            listener: await TcpListening(port: 0).listener(),
+            handling: handling,
+            policy: ServerPolicy(),
+            clock: SystemClock()
+        ).started();
+    }
+
+    async fake() is Fixture {
+        let api = FakeGitHub(SystemClock());
+        Fixture(server: await self.started(api), api: api);
+    }
+}
+
+// The failure a read ends in, as text.
+hidden object Outcome {
+    Outcome();
+
+    async of_issue(installation is Installation, repo is string, number is int) is string {
+        try {
+            (await installation.repository("acme", repo).issue(number)).title();
+        }
+        catch failure is GitHubFailure {
+            self.text(failure);
+        };
+    }
+
+    async of_create(installation is Installation, repo is string, title is string) is string {
+        try {
+            (await installation.repository("acme", repo).create_issue(title: title))
+                .number()
+                .string();
+        }
+        catch failure is GitHubFailure {
+            self.text(failure);
+        };
+    }
+
+    text(failure is GitHubFailure) is string {
+        try {
+            throw failure;
+        }
+        catch GitHubFailure.rate_limited(wait, reset, request) {
+            "rate_limited " + wait.string() + " " + reset.string() + " " + request;
+        }
+        catch GitHubFailure.unauthorized(request) {
+            "unauthorized " + request;
+        }
+        catch GitHubFailure.forbidden(message, _request) {
+            "forbidden " + message;
+        }
+        catch GitHubFailure.not_found(request) {
+            "not_found " + request;
+        }
+        catch GitHubFailure.invalid(message, errors, _request) {
+            "invalid " + message + " " + errors;
+        }
+        catch GitHubFailure.api(status, message, _request) {
+            "api " + status.string() + " " + message;
+        }
+        catch GitHubFailure.unknown(reason) {
+            "unknown " + reason;
+        }
+        catch GitHubFailure.malformed(reason) {
+            "malformed " + reason;
+        };
+    }
+}
+
+async test "the app finds its installation, narrowed to the repository, and reads every page" {
+    let fixture = await Fixtures().fake();
+    let installation = await fixture.app().installation_for("acme", "widgets");
+    test.is(installation.id(), 7);
+    let repo = installation.repository("acme", "widgets");
+    let issues = await repo.issues();
+    test.is(
+        issues.map() -> issue {
+            issue.number();
+        },
+        [1, 3, 4, 5]
+    );
+    test.is(issues[0].author() + " " + issues[0].labels().join(","), "ada bug");
+    test.is(fixture.api().tokens(), ["{\"repositories\":[\"widgets\"]}"]);
+    // Three pages, one token.
+    test.is(
+        fixture.api().requests().filter() -> line {
+            line.starts_with("GET /repos/acme/widgets/issues");
+        }.size(),
+        3
+    );
+    test.is((await repo.issues(limit: 3)).size(), 2);
+    let pulls = await repo.pulls();
+    test.is(pulls[0].number(), 2);
+    let pull = await repo.pull(2);
+    test.ok(pull.draft() && !pull.merged());
+    test.is(pull.head() + " -> " + pull.base(), "feature -> main");
+    await fixture.close();
+}
+
+hidden object Fixtures {
+    Fixtures();
+
+    async fake() is Fixture {
+        await Servers().fake();
+    }
+}
+
+async test "issues are opened, commented on and labelled" {
+    let fixture = await Fixtures().fake();
+    let installation = fixture.app().installation(
+        installation_id: 7,
+        permissions: [Permission(name: "issues", level: "write")]
+    );
+    let repo = installation.repository("acme", "widgets");
+    let opened = await repo.create_issue(
+        title: "Crash on start",
+        body: "Steps…",
+        labels: ["bug", "p1"]
+    );
+    test.is(opened.number(), 6);
+    test.is(opened.labels(), ["bug", "p1"]);
+    let comment = await repo.comment(number: 1, body: "Thanks!");
+    test.is(comment.id(), 100);
+    test.is(comment.body(), "Thanks!");
+    test.is(await repo.label(number: 1, labels: ["triage"]), ["bug", "triage"]);
+    test.is(fixture.api().tokens(), ["{\"permissions\":{\"issues\":\"write\"}}"]);
+    test.is(
+        await Outcome().of_create(installation, "widgets", ""),
+        "invalid Validation Failed [{\"resource\":\"Issue\",\"code\":\"missing_field\",\"field\":\"title\"}]"
+    );
+    await fixture.close();
+}
+
+async test "the token is cached and renewed five minutes before its hour is up" {
+    let fixture = await Fixtures().fake();
+    let clock = SteppedClock();
+    let installation = fixture.app(TestKeys().pkcs1(), clock, Duration(seconds: 10.rat()))
+        .installation(7);
+    let repo = installation.repository("acme", "widgets");
+    await repo.issue(1);
+    await repo.issue(1);
+    clock.step(3200);
+    await repo.issue(1);
+    test.is(fixture.api().tokens().size(), 1);
+    clock.step(200);
+    await repo.issue(1);
+    test.is(fixture.api().tokens().size(), 2);
+    await fixture.close();
+}
+
+async test "a PKCS#1 key and the same key as PKCS#8 sign the same JWT" {
+    let fixture = await Fixtures().fake();
+    let clock = FixedClock(1765440000);
+    let timeout = Duration(seconds: 10.rat());
+    test.is(
+        fixture.app(TestKeys().pkcs1(), clock, timeout).jwt(),
+        fixture.app(TestKeys().pkcs8(), clock, timeout).jwt()
+    );
+    let wrong = try {
+        fixture.app("not a key", clock, timeout);
+        "read";
+    }
+    catch failure is GitHubFailure {
+        Outcome().text(failure);
+    };
+    test.is(wrong, "malformed a private key that is not PEM");
+    await fixture.close();
+}
+
+async test "throttling, refusals and timeouts are typed and carry no token" {
+    let fixture = await Fixtures().fake();
+    let installation = fixture.app().installation(7);
+    let outcomes = [
+        await Outcome().of_issue(installation, "limited", 1),
+        await Outcome().of_issue(installation, "burst", 1),
+        await Outcome().of_issue(installation, "private", 1),
+        await Outcome().of_create(installation, "readonly", "Hi"),
+        await Outcome().of_issue(
+            fixture.app(TestKeys().pkcs1(), SystemClock(), Duration(seconds: rat(3, 10)))
+                .installation(7),
+            "slow",
+            1
+        )
+    ];
+    test.ok(outcomes[0].starts_with("rate_limited ") && outcomes[0].ends_with(" 4102444800 GH-1"));
+    test.is(outcomes[1], "rate_limited 5 0 GH-1");
+    test.is(outcomes[2], "not_found GH-1");
+    test.is(outcomes[3], "forbidden Resource not accessible by integration");
+    test.is(outcomes[4], "unknown no answer within the timeout");
+    test.ok(!outcomes.join(" ").contains("ghs_"));
+    // A JWT from another key is refused.
+    let stranger = GitHubApp(
+        app_id: "99999",
+        private_key: TestKeys().pkcs1(),
+        base: "http://127.0.0.1:" + fixture.port().string(),
+        client: HttpClient(endpoints: LoopbackEndpoints())
+    );
+    test.is(await Outcome().of_issue(stranger.installation(7), "widgets", 1), "unauthorized GH-1");
+    await fixture.close();
+}
+
+// Records the events it is given; fails the first time when told to.
+hidden object Recorder does GitHubEventHandling {
+    has seen is Atomic<@string>;
+    has failing is Atomic<bool>;
+
+    Recorder(failing is bool) {
+        let none_yet is @string = [];
+        seen = Atomic(none_yet);
+        self.failing = Atomic(failing);
+    }
+
+    async handled(event is GitHubEvent) is void {
+        if failing.value() {
+            failing.replace(false);
+            throw GitHubFailure.malformed("the queue is down");
+        }
+        seen.replace(
+            seen.value() + [
+                event.name() + " " + event.action() + " #" + event.issue().number().string()
+            ]
+        );
+    }
+
+    seen() is @string {
+        seen.value();
+    }
+}
+
+hidden object Delivery {
+    has port is int;
+
+    Delivery(port is int) {
+        self.port = port;
+    }
+
+    // Posts body as delivery id, signed with secret; the endpoint's status.
+    async status(body is string, delivery is string, secret is string) is int {
+        let signature = "sha256=" + Hmac(
+            HmacHash.sha256,
+            SecretBytes(Utf8Encoded(secret).bytes()),
+            Utf8Encoded(body).bytes()
+        ).hex();
+        let client = HttpClient(endpoints: LoopbackEndpoints());
+        let reply = await client.response(
+            Request(
+                url: "http://127.0.0.1:" + port.string() + "/github",
+                method: Method.post,
+                content: BytesBody(
+                    bytes: Utf8Encoded(body).bytes(),
+                    media_type: "application/json"
+                ),
+                headers: Headers(
+                    entries: [
+                        Header(name: "X-Hub-Signature-256", value: signature),
+                        Header(name: "X-GitHub-Event", value: "issues"),
+                        Header(name: "X-GitHub-Delivery", value: delivery)
+                    ]
+                )
+            )
+        );
+        await reply.text();
+        StatusCode(reply::Head::status).number();
+    }
+}
+
+async test "a webhook endpoint processes each delivery once and refuses forged ones" {
+    let recorder = Recorder(false);
+    let server = await Servers().started(
+        GitHubWebhookHandling(webhook: GitHubWebhook("webhook-secret"), events: recorder)
+    );
+    let delivery = Delivery(server::Local::port);
+    let opened = "{\"action\":\"opened\",\"issue\":{\"number\":7,\"title\":\"Bug\"}}";
+    test.is(await delivery.status(opened, "d-1", "webhook-secret"), 200);
+    test.is(await delivery.status(opened, "d-1", "webhook-secret"), 200);
+    test.is(await delivery.status(opened, "d-2", "webhook-secret"), 200);
+    test.is(recorder.seen(), ["issues opened #7", "issues opened #7"]);
+    test.is(await delivery.status(opened, "d-3", "forged-secret"), 401);
+    test.is(await delivery.status("not json", "d-4", "webhook-secret"), 400);
+    test.is(recorder.seen().size(), 2);
+    await server.drain(limit: Duration(seconds: 10.rat()));
+}
+
+async test "work that fails answers 500, and the redelivery is processed" {
+    let recorder = Recorder(true);
+    let server = await Servers().started(
+        GitHubWebhookHandling(webhook: GitHubWebhook("webhook-secret"), events: recorder)
+    );
+    let delivery = Delivery(server::Local::port);
+    let closed = "{\"action\":\"closed\",\"issue\":{\"number\":8,\"title\":\"Done\"}}";
+    test.is(await delivery.status(closed, "d-5", "webhook-secret"), 500);
+    test.is(await delivery.status(closed, "d-5", "webhook-secret"), 200);
+    test.is(recorder.seen(), ["issues closed #8"]);
+    await server.drain(limit: Duration(seconds: 10.rat()));
+}

@@ -1,0 +1,261 @@
+module fake;
+
+// A fake of the GitHub REST API for the tests. It checks the app's JWT with
+// the test public key (issuer 12345), issues installation tokens
+// ghs_test_<n> for installation 7, and serves acme/widgets: five issues in
+// pages of two (number 2 is a pull request), issue writes, labels, comments
+// and pull requests. Other repositories: limited (primary rate limit),
+// burst (secondary rate limit), private (404), readonly (writes 403) and
+// slow (stalls two seconds).
+
+import "keys" take TestKeys;
+import "http/handler" take Handling, HandlingResult, ResponseHandling;
+import "http/request_context" take HttpRequestContext;
+import "http/message" take Request, Response;
+import "http/method" take Method;
+import "http/status" take StatusCode;
+import "http/body" take BytesBody;
+import "http/header" take Headers, Header;
+import "json" take Json, JsonField, ParsedJson;
+import "url/query" take ParsedQuery;
+import "crypto/jwt" take JwtVerified, JwtRsaKey, JwtAlgorithm;
+import "crypto/rsa" take RsaPublicKey;
+import "encoding/pem" take PemBlock;
+import "encoding/utf" take Utf8Encoded;
+import "async/atomic" take Atomic;
+import "time/clock" take Timing;
+import "time/duration" take Duration;
+
+// The fake API.
+object FakeGitHub does Handling {
+    has clock is Timing;
+    has tokens is Atomic<@string>;
+    has requests is Atomic<@string>;
+
+    // A fake that waits on clock when it stalls.
+    FakeGitHub(clock is Timing) {
+        self.clock = clock;
+        let none_yet is @string = [];
+        tokens = Atomic(none_yet);
+        requests = Atomic(none_yet);
+    }
+
+    // The token requests' bodies so far, one per token issued.
+    tokens() is @string {
+        tokens.value();
+    }
+
+    // The requests so far: "METHOD path".
+    requests() is @string {
+        requests.value();
+    }
+
+    // Answers by path.
+    async handling(request is Request, context is HttpRequestContext) is HandlingResult {
+        let body = await request.text(1048576);
+        let headers = request::Head::headers;
+        let target = request::Head::target;
+        let path = target.path();
+        let posting = request::Head::method == Method.post;
+        requests.replace(requests.value() + [(if posting: "POST " else: "GET ") + path]);
+        if (headers.maybe("User-Agent").text() else "") == "" {
+            return self.json(
+                403,
+                "{\"message\":\"Request forbidden by administrative rules. Please make sure your request has a User-Agent header.\"}",
+                []
+            );
+        }
+        let authorization = headers.maybe("Authorization").text() else "";
+        if path.starts_with("/app/") || path.ends_with("/installation") {
+            if !self.signed_by_app(authorization) {
+                return self.json(
+                    401,
+                    "{\"message\":\"A JSON web token could not be decoded\"}",
+                    []
+                );
+            }
+            if path == "/app/installations/7/access_tokens" && posting {
+                tokens.replace(tokens.value() + [body]);
+                return self.json(
+                    201,
+                    "{\"token\":\"ghs_test_" + tokens.value().size().string() +
+                        "\",\"expires_at\":\"2026-12-11T11:00:00Z\"}",
+                    []
+                );
+            }
+            if path == "/repos/acme/widgets/installation" {
+                return self.json(200, "{\"id\":7}", []);
+            }
+            return self.json(404, "{\"message\":\"Not Found\"}", []);
+        }
+        let issued = (0..tokens.value().size()).map() -> index {
+            "Bearer ghs_test_" + (index + 1).string();
+        };
+        if !issued.contains(authorization) {
+            return self.json(401, "{\"message\":\"Bad credentials\"}", []);
+        }
+        if path.starts_with("/repos/acme/limited/") {
+            return self.json(
+                403,
+                "{\"message\":\"API rate limit exceeded for installation ID 7.\"}",
+                [
+                    Header(name: "x-ratelimit-remaining", value: "0"),
+                    Header(name: "x-ratelimit-reset", value: "4102444800")
+                ]
+            );
+        }
+        if path.starts_with("/repos/acme/burst/") {
+            return self.json(
+                403,
+                "{\"message\":\"You have exceeded a secondary rate limit.\"}",
+                [Header(name: "retry-after", value: "5")]
+            );
+        }
+        if path.starts_with("/repos/acme/private/") {
+            return self.json(404, "{\"message\":\"Not Found\"}", []);
+        }
+        if path.starts_with("/repos/acme/readonly/") && posting {
+            return self.json(403, "{\"message\":\"Resource not accessible by integration\"}", []);
+        }
+        if path.starts_with("/repos/acme/slow/") {
+            await clock.wait(Duration(seconds: 2.rat()));
+            return self.json(200, self.issue(1), []);
+        }
+        if path == "/repos/acme/widgets/issues" && !posting {
+            let page = ParsedQuery(target.query() else "")
+                .parameters()
+                .maybe("page")
+                .text() else "1";
+            let host = headers.maybe("Host").text() else "127.0.0.1";
+            let next_link = "<http://" + host +
+                "/repos/acme/widgets/issues?state=open&per_page=100&page=";
+            if page == "1" {
+                return self.json(
+                    200,
+                    "[" + self.issue(1) + "," + self.pull(2) + "]",
+                    [
+                        Header(
+                            name: "Link",
+                            value: next_link + "2>; rel=\"next\", " + next_link + "3>; rel=\"last\""
+                        )
+                    ]
+                );
+            }
+            if page == "2" {
+                return self.json(
+                    200,
+                    "[" + self.issue(3) + "," + self.issue(4) + "]",
+                    [Header(name: "Link", value: next_link + "3>; rel=\"next\", " + next_link +
+                        "1>; rel=\"first\"")]
+                );
+            }
+            return self.json(200, "[" + self.issue(5) + "]", []);
+        }
+        if path == "/repos/acme/widgets/issues" && posting {
+            let asked = ParsedJson(body).root();
+            if asked.text("title") == "" {
+                return self.json(
+                    422,
+                    "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Issue\",\"code\":\"missing_field\",\"field\":\"title\"}]}",
+                    []
+                );
+            }
+            let made = ParsedJson(self.issue(6)).root().merged(
+                Json(
+                    JsonField("title", asked.text("title")),
+                    JsonField(
+                        "labels",
+                        Json(items: (asked.maybe("labels").list() else []).map() -> label {
+                            Json(JsonField("name", label.text()));
+                        })
+                    )
+                )
+            );
+            return self.json(201, made.string(), []);
+        }
+        if path == "/repos/acme/widgets/issues/1" {
+            return self.json(200, self.issue(1), []);
+        }
+        if path == "/repos/acme/widgets/issues/1/comments" && posting {
+            return self.json(
+                201,
+                Json(
+                    JsonField("id", 100),
+                    JsonField("body", ParsedJson(body).root().text("body")),
+                    JsonField(
+                        "html_url",
+                        "https://github.com/acme/widgets/issues/1#issuecomment-100"
+                    )
+                ).string(),
+                []
+            );
+        }
+        if path == "/repos/acme/widgets/issues/1/labels" && posting {
+            let added = ParsedJson(body).root().list("labels").map() -> label {
+                "{\"name\":\"" + label.text() + "\"}";
+            };
+            return self.json(200, "[{\"name\":\"bug\"}," + added.join(",") + "]", []);
+        }
+        if path == "/repos/acme/widgets/pulls" {
+            return self.json(200, "[" + self.pull(2) + "]", []);
+        }
+        if path == "/repos/acme/widgets/pulls/2" {
+            return self.json(
+                200,
+                ParsedJson(self.pull(2)).root().merged(Json(JsonField("merged", false))).string(),
+                []
+            );
+        }
+        self.json(404, "{\"message\":\"Not Found\"}", []);
+    }
+
+    hidden signed_by_app(authorization is string) is bool {
+        if !authorization.starts_with("Bearer ") {
+            return false;
+        }
+        let key = JwtRsaKey(
+            algorithm: JwtAlgorithm.rs256,
+            verifying: RsaPublicKey(PemBlock(TestKeys().public()).bytes())
+        );
+        try {
+            JwtVerified(
+                token: authorization.slice(7, authorization.length()),
+                key: key,
+                clock: clock,
+                leeway: Duration(seconds: 7200.rat()),
+                issuer: "12345"
+            ).claims();
+            true;
+        }
+        catch e is Error {
+            false;
+        };
+    }
+
+    hidden issue(number is int) is string {
+        "{\"number\":" + number.string() + ",\"title\":\"Issue " + number.string() +
+            "\",\"state\":\"open\",\"body\":\"\",\"labels\":[{\"name\":\"bug\"}],\"user\":{\"login\":\"ada\"},\"html_url\":\"https://github.com/acme/widgets/issues/" +
+            number.string() + "\"}";
+    }
+
+    hidden pull(number is int) is string {
+        "{\"number\":" + number.string() + ",\"title\":\"Pull " + number.string() +
+            "\",\"state\":\"open\",\"draft\":true,\"pull_request\":{},\"head\":{\"ref\":\"feature\"},\"base\":{\"ref\":\"main\"},\"html_url\":\"https://github.com/acme/widgets/pull/" +
+            number.string() + "\"}";
+    }
+
+    hidden json(status is int, text is string, headers is @Header) is HandlingResult {
+        ResponseHandling(
+            Response(
+                status: StatusCode(status).status(),
+                content: BytesBody(
+                    bytes: Utf8Encoded(text).bytes(),
+                    media_type: "application/json"
+                ),
+                headers: Headers(
+                    entries: headers + [Header(name: "X-GitHub-Request-Id", value: "GH-1")]
+                )
+            )
+        );
+    }
+}
