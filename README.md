@@ -10,7 +10,7 @@ A [GitHub App](https://docs.github.com/en/apps) for Okkama. It covers:
 
 The package is pure Okkama over std's HTTP client (0.7.5 or later).
 
-```okkama
+```typescript
 let app = GitHubApp(app_id: "12345", private_key: key_pem);
 let installation = await app.installation_for("acme", "widgets");
 let repo = installation.repository("acme", "widgets");
